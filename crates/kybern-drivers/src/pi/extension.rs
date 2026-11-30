@@ -364,10 +364,8 @@ fn mode_name_checked(mode: PermissionMode) -> Result<&'static str> {
     match mode {
         PermissionMode::Supervised => Ok("supervised"),
         PermissionMode::AcceptEdits => Ok("accept_edits"),
+        PermissionMode::Auto => Ok("auto"),
         PermissionMode::FullAccess => Ok("full_access"),
-        PermissionMode::Auto => {
-            Err(DriverError::Unsupported("Pi does not support Auto permissions; choose Supervised, Accept edits, or Full access".into()))
-        }
     }
 }
 
@@ -769,9 +767,11 @@ mod tests {
     }
 
     #[test]
-    fn maps_modes_and_decisions_without_auto() {
+    fn maps_modes_and_decisions() {
+        assert_eq!(mode_command(PermissionMode::Supervised).unwrap(), "/kybern-permission-mode supervised");
         assert_eq!(mode_command(PermissionMode::AcceptEdits).unwrap(), "/kybern-permission-mode accept_edits");
-        assert!(mode_command(PermissionMode::Auto).is_err());
+        assert_eq!(mode_command(PermissionMode::Auto).unwrap(), "/kybern-permission-mode auto");
+        assert_eq!(mode_command(PermissionMode::FullAccess).unwrap(), "/kybern-permission-mode full_access");
         assert_eq!(permission_response(&ApprovalDecision::AllowOnce).unwrap(), ALLOW_ONCE);
         assert_eq!(permission_response(&ApprovalDecision::AllowAlways).unwrap(), ALLOW_ALWAYS);
         assert_eq!(permission_response(&ApprovalDecision::Deny { reason: None }).unwrap(), DENY);

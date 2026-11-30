@@ -101,10 +101,7 @@ impl PiDriver {
             binary_path: None,
             version: None,
             unavailable_reason: None,
-            supported_permission_modes: match self.flavor {
-                Flavor::Pi => vec![PermissionMode::Supervised, PermissionMode::AcceptEdits, PermissionMode::FullAccess],
-                Flavor::Omp => PermissionMode::ALL.to_vec(),
-            },
+            supported_permission_modes: PermissionMode::ALL.to_vec(),
             supports_fork: true,
             supports_model_switch: true,
             supports_effort_switch: true,

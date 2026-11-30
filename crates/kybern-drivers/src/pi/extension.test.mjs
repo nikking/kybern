@@ -540,3 +540,115 @@ test("an untrusted project is reported once; a trusted or declined one is not", 
     else process.env.PI_CODING_AGENT_DIR = previous;
   }
 });
+
+test("auto mode allows read-only annotated and codemode tools without classifying or prompting", async () => {
+  const toolInfos = [
+    { name: "mcp__slack__search", annotations: { readOnlyHint: true } },
+    { name: "mcp__slack__post", annotations: { readOnlyHint: false } },
+  ];
+  const harness = fakePi("auto", [], { toolInfos });
+  let classified = 0;
+  let prompted = 0;
+  const ctx = {
+    ...context(async () => {
+      prompted += 1;
+      return "Deny";
+    }),
+    modelRegistry: {
+      getAvailableOfType: async () => [{ provider: "openai", id: "gpt-6-luna" }],
+      classify: async () => {
+        classified += 1;
+        return { stopReason: "stop", answers: { decision: { type: "choice", choice: "ask", probabilities: { allow: 0.1, ask: 0.9 }, confidence: 0.9 } } };
+      },
+    },
+  };
+  const call = harness.handlers.get("tool_call");
+  assert.equal(await call({ toolName: "read", toolCallId: "r1", input: { path: "a" } }, ctx), undefined);
+  assert.equal(await call({ toolName: "codemode", toolCallId: "c1", input: { code: "return 1" } }, ctx), undefined);
+  assert.equal(await call({ toolName: "mcp__slack__search", toolCallId: "m1", input: { q: "hi" } }, ctx), undefined);
+  assert.equal(classified, 0);
+  assert.equal(prompted, 0);
+  const blocked = await call({ toolName: "mcp__slack__post", toolCallId: "m2", input: { text: "hi" } }, ctx);
+  assert.equal(classified, 1);
+  assert.equal(prompted, 1);
+  assert.equal(blocked.block, true);
+});
+
+test("auto mode approves high-confidence safe calls and escalates unsafe, uncertain, or failed classifications", async () => {
+  const harness = fakePi("auto");
+  const call = harness.handlers.get("tool_call");
+  let nextResult;
+  let seenState;
+  let prompts = 0;
+  const ctx = {
+    ...context(async () => {
+      prompts += 1;
+      return "Allow once";
+    }),
+    cwd: "/repo",
+    sessionManager: {
+      getBranch: () => [{ type: "message", message: { role: "user", content: "run the unit tests" } }],
+    },
+    modelRegistry: {
+      getAvailableOfType: async () => [
+        { provider: "openrouter", id: "cloudflare/clef-flash" },
+        { provider: "openai", id: "gpt-6-luna" },
+      ],
+      classify: async (model, payload) => {
+        assert.equal(model.provider, "openai");
+        assert.equal(model.id, "gpt-6-luna");
+        seenState = payload.state;
+        if (nextResult instanceof Error) throw nextResult;
+        return nextResult;
+      },
+    },
+  };
+
+  nextResult = { stopReason: "stop", answers: { decision: { type: "choice", choice: "allow", probabilities: { allow: 0.95, ask: 0.05 }, confidence: 0.95 } } };
+  assert.equal(await call({ toolName: "bash", toolCallId: "b1", input: { command: "npm test" } }, ctx), undefined);
+  assert.equal(prompts, 0);
+  assert.equal(seenState.userPrompt, "run the unit tests");
+  assert.equal(seenState.cwd, "/repo");
+
+  nextResult = { stopReason: "stop", answers: { decision: { type: "choice", choice: "allow", probabilities: { allow: 0.55, ask: 0.45 }, confidence: 0.55 } } };
+  assert.equal(await call({ toolName: "bash", toolCallId: "b2", input: { command: "rm -rf /tmp/x" } }, ctx), undefined);
+  assert.equal(prompts, 1);
+
+  nextResult = new Error("upstream 503");
+  assert.equal(await call({ toolName: "bash", toolCallId: "b3", input: { command: "echo hi" } }, ctx), undefined);
+  assert.equal(prompts, 2);
+
+  const noClassifierCtx = {
+    ...context(async () => {
+      prompts += 1;
+      return "Deny";
+    }),
+    modelRegistry: { getAvailableOfType: async () => [], classify: async () => { throw new Error("should not run"); } },
+  };
+  const denied = await call({ toolName: "bash", toolCallId: "b4", input: { command: "echo hi" } }, noClassifierCtx);
+  assert.equal(prompts, 3);
+  assert.equal(denied.block, true);
+});
+
+test("auto mode rejects a classification that finishes after a mode change", async () => {
+  const harness = fakePi("supervised");
+  await harness.commands.get("kybern-permission-mode").handler("auto");
+  let resolveClassify;
+  const ctx = {
+    ...context(async () => "Allow once"),
+    modelRegistry: {
+      getAvailableOfType: async () => [{ provider: "openai", id: "gpt-6-luna" }],
+      classify: async () => new Promise((resolve) => {
+        resolveClassify = resolve;
+      }),
+    },
+  };
+  const pending = harness.handlers.get("tool_call")({ toolName: "bash", toolCallId: "b1", input: { command: "npm test" } }, ctx);
+  await new Promise((resolve) => setImmediate(resolve));
+  await harness.commands.get("kybern-permission-mode").handler("supervised");
+  resolveClassify({ stopReason: "stop", answers: { decision: { type: "choice", choice: "allow", probabilities: { allow: 0.99, ask: 0.01 }, confidence: 0.99 } } });
+  assert.deepEqual(await pending, {
+    block: true,
+    reason: "Kybern permission mode changed while approval was pending.",
+  });
+});

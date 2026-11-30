@@ -39,13 +39,15 @@ the driver never silently falls back to unrestricted execution.
 | --- | --- |
 | Supervised | Read-only built-in and Kybern app tools run; edits, shell commands, and custom tools require approval. |
 | Auto-accept edits | Reads and built-in edits/writes run; shell commands and custom tools require approval. |
+| Auto | Read-only built-ins, Kybern app tools, `readOnlyHint` MCP tools, and `codemode` run; other tool calls are reviewed by an available Pi classifier model (`ctx.modelRegistry.classify()`) and escalate to approval when flagged, uncertain, or unavailable. |
 | Full access | The Kybern tool hook does not request approval. |
 
-Pi has no Kybern AI approval reviewer, so **Auto** is not offered. Changing modes
-uses an internal native extension command and clears previous exact-call grants.
-**Always allow** applies only to the same tool name and exact arguments for that
-Pi session. A denial, expired request, unavailable approval UI, or hook failure
-blocks the call. Native extension dialogs still use the normal question UI.
+In **Auto** mode, classifier errors or missing classifier credentials fail closed
+to the normal approval prompt. Changing modes uses an internal native extension
+command and clears previous exact-call grants. **Always allow** applies only to
+the same tool name and exact arguments for that Pi session. A denial, expired
+request, unavailable approval UI, or hook failure blocks the call. Native
+extension dialogs still use the normal question UI.
 
 These are tool-hook permissions, not an operating-system sandbox. Installed Pi
 extensions execute as the user, as they do when running Pi directly.
