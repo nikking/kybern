@@ -24,6 +24,8 @@ function fakePi(initialMode = "supervised", configuredTools, policy = {}) {
   else delete process.env.KYBERN_PI_DENIED_TOOLS;
   if (policy.allowedMcpServers) process.env.KYBERN_PI_ALLOWED_MCP_SERVERS = JSON.stringify(policy.allowedMcpServers);
   else delete process.env.KYBERN_PI_ALLOWED_MCP_SERVERS;
+  // Never pick up a developer's real <agent dir>/auto-review.mjs.
+  process.env.PI_AUTO_REVIEW_MODULE = policy.autoReviewModule ?? "off";
   const commands = new Map();
   const tools = new Map();
   const handlers = new Map();
@@ -651,4 +653,82 @@ test("auto mode rejects a classification that finishes after a mode change", asy
     block: true,
     reason: "Kybern permission mode changed while approval was pending.",
   });
+});
+
+test("auto mode delegates to a shared reviewer module, logs outcomes, and reloads it when it changes", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "kybern-auto-review-"));
+  try {
+    const modulePath = join(directory, "auto-review.mjs");
+    const writeReviewer = (allowCommand) =>
+      writeFile(
+        modulePath,
+        `export const calls = globalThis.__reviewCalls ??= [];
+export async function review(toolName, input, ctx) {
+  calls.push({ toolName, input, cwd: ctx.cwd });
+  return { allow: input.command === ${JSON.stringify(allowCommand)}, note: "test reviewer", source: "classifier" };
+}
+export function logDecision(record) { (globalThis.__reviewLogs ??= []).push(record); }
+`,
+      );
+    globalThis.__reviewCalls = [];
+    globalThis.__reviewLogs = [];
+    await writeReviewer("npm test");
+    const harness = fakePi("auto", undefined, { autoReviewModule: modulePath });
+    const call = harness.handlers.get("tool_call");
+    let prompts = 0;
+    const ctx = {
+      ...context(async () => {
+        prompts += 1;
+        return "Deny";
+      }),
+      cwd: "/repo",
+      modelRegistry: { classify: async () => { throw new Error("built-in classifier should not run"); } },
+    };
+
+    assert.equal(await call({ toolName: "bash", toolCallId: "b1", input: { command: "npm test" } }, ctx), undefined);
+    assert.equal(prompts, 0);
+    assert.deepEqual(globalThis.__reviewCalls, [{ toolName: "bash", input: { command: "npm test" }, cwd: "/repo" }]);
+
+    const denied = await call({ toolName: "bash", toolCallId: "b2", input: { command: "make deploy" } }, ctx);
+    assert.equal(denied.block, true);
+    assert.equal(prompts, 1);
+    assert.deepEqual(globalThis.__reviewLogs.map((r) => [r.host, r.mode, r.toolName, r.outcome]), [
+      ["kybern", "auto", "bash", "auto-allow"],
+      ["kybern", "auto", "bash", "user-deny"],
+    ]);
+
+    // Edits apply on the next call without restarting Pi.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await writeReviewer("make deploy");
+    assert.equal(await call({ toolName: "bash", toolCallId: "b3", input: { command: "make deploy" } }, ctx), undefined);
+    assert.equal(prompts, 1);
+  } finally {
+    delete globalThis.__reviewCalls;
+    delete globalThis.__reviewLogs;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("auto mode asks instead of auto-approving when the shared reviewer cannot load", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "kybern-auto-review-"));
+  try {
+    const modulePath = join(directory, "auto-review.mjs");
+    await writeFile(modulePath, "export const review = ;\n");
+    const harness = fakePi("auto", undefined, { autoReviewModule: modulePath });
+    let prompts = 0;
+    const ctx = {
+      ...context(async () => {
+        prompts += 1;
+        return "Allow once";
+      }),
+      modelRegistry: {
+        getAvailableOfType: async () => [{ provider: "openai", id: "gpt-6-luna" }],
+        classify: async () => { throw new Error("built-in classifier should not run"); },
+      },
+    };
+    assert.equal(await harness.handlers.get("tool_call")({ toolName: "bash", toolCallId: "b1", input: { command: "npm test" } }, ctx), undefined);
+    assert.equal(prompts, 1);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });

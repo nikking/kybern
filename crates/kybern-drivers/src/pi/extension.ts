@@ -4,10 +4,11 @@
 // directory, so package-relative imports would not resolve reliably. Node
 // built-ins are fine.
 
-import { readFileSync, realpathSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const PROTOCOL_VERSION = 1;
 const COMMAND_SENTINEL = "kybern-extension";
@@ -272,6 +273,36 @@ async function classifyAutoApproval(toolName, serializedInput, ctx) {
   }
 }
 
+function piAgentDir() {
+  return process.env.PI_CODING_AGENT_DIR
+    ? resolve(process.env.PI_CODING_AGENT_DIR.replace(/^~(?=$|[\\/])/, homedir()))
+    : join(homedir(), ".pi", "agent");
+}
+
+// Optional user-provided Auto reviewer shared with standalone Pi setups:
+// <agent dir>/auto-review.mjs, or PI_AUTO_REVIEW_MODULE=<path>|off. It exports
+// review(toolName, input, ctx) -> { allow, ... } and logDecision(record).
+// Re-imported when the file changes so edits apply without restarting Pi.
+// Returns undefined when absent (use the built-in classifier) and null when
+// present but unloadable (fail closed: ask the user).
+async function loadAutoReviewer() {
+  const raw = String(process.env.PI_AUTO_REVIEW_MODULE || "").trim();
+  if (raw === "off") return undefined;
+  const file = raw ? resolve(raw.replace(/^~(?=$|[\\/])/, homedir())) : join(piAgentDir(), "auto-review.mjs");
+  let mtime;
+  try {
+    mtime = statSync(file).mtimeMs;
+  } catch {
+    return undefined;
+  }
+  try {
+    const reviewer = await import(`${pathToFileURL(file).href}?v=${mtime}`);
+    return typeof reviewer.review === "function" ? reviewer : null;
+  } catch {
+    return null;
+  }
+}
+
 function isAllowedWithoutPrompt(mode, toolName, appToolNames) {
   if (mode === "full_access") return true;
   if (appToolNames.has(toolName) || READ_ONLY_TOOLS.has(toolName)) return true;
@@ -492,8 +523,7 @@ async function inlineExtraSkills(text, listCommands, notify) {
 // "do not trust". A folder nobody has decided about is the one worth a notice.
 export function projectTrustDeclined(cwd) {
   try {
-    const agentDir = process.env.PI_CODING_AGENT_DIR ? resolve(process.env.PI_CODING_AGENT_DIR.replace(/^~(?=$|[\\/])/, homedir())) : join(homedir(), ".pi", "agent");
-    const data = JSON.parse(readFileSync(join(agentDir, "trust.json"), "utf8").replace(/^\uFEFF/, ""));
+    const data = JSON.parse(readFileSync(join(piAgentDir(), "trust.json"), "utf8").replace(/^\uFEFF/, ""));
     if (typeof data !== "object" || data === null) return false;
     const same = (a, b) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
     let directory = realpathSync(resolve(cwd));
@@ -646,17 +676,45 @@ export default function kybernExtension(pi) {
       const callKey = exactCallKey(toolName, input);
       if (exactCallGrants.has(callKey)) return;
 
+      // Set only when a shared Auto reviewer handled the call, so it can log the outcome.
+      let reviewer;
+      let verdict;
+      const started = performance.now();
+      const logAuto = (outcome) => {
+        try {
+          reviewer?.logDecision?.({ host: "kybern", mode, toolName, input, ctx, verdict, outcome, started });
+        } catch {
+          // Logging never affects the decision.
+        }
+      };
+
       if (mode === "auto") {
         if (AUTO_SAFE_TOOLS.has(toolName) || isReadOnlyAnnotated(pi, toolName)) return;
         const reviewRevision = modeRevision;
-        const approved = await classifyAutoApproval(toolName, serializedInput, ctx);
+        reviewer = await loadAutoReviewer();
+        let approved = false;
+        if (reviewer === undefined) {
+          approved = await classifyAutoApproval(toolName, serializedInput, ctx);
+        } else if (reviewer) {
+          try {
+            verdict = await reviewer.review(toolName, input, ctx);
+            approved = verdict?.allow === true;
+          } catch {
+            approved = false;
+          }
+        }
         if (reviewRevision !== modeRevision) {
+          logAuto("blocked-mode-changed");
           return { block: true, reason: "Kybern permission mode changed while approval was pending." };
         }
-        if (approved) return;
+        if (approved) {
+          logAuto("auto-allow");
+          return;
+        }
       }
 
       if (ctx.mode !== "rpc" || !ctx.hasUI) {
+        logAuto("blocked-no-ui");
         return { block: true, reason: "Kybern approval is unavailable." };
       }
 
@@ -676,8 +734,10 @@ export default function kybernExtension(pi) {
       });
 
       if (approvalRevision !== modeRevision) {
+        logAuto("blocked-mode-changed");
         return { block: true, reason: "Kybern permission mode changed while approval was pending." };
       }
+      logAuto(choice === ALLOW_ALWAYS ? "user-allow-always" : choice === ALLOW_ONCE ? "user-allow-once" : "user-deny");
 
       if (choice === ALLOW_ALWAYS) {
         if (exactCallGrants.size >= MAX_EXACT_CALL_GRANTS) {
